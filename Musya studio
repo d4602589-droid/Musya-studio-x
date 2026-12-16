@@ -1,0 +1,1619 @@
+import json
+import math
+from pyodide.ffi import create_proxy
+import js
+
+ENGINE_NAME = "Musya Engine"
+ENGINE_TAG = "1.4.1"
+STUDIO_CREDIT = "by Musya Studio"
+
+WIDTH = 800
+HEIGHT = 520
+FOV = 430.0
+NEAR_Z = 0.4
+GRID_STEP = 2.0
+BASEPLATE_HALF = 250.0
+VOID_Y = -8.0
+SPLASH_DURATION_FRAMES = 140
+STORAGE_MAIN_KEY = "musya_engine_1_4_main"
+STORAGE_SLOTS_KEY = "musya_engine_1_4_slots"
+
+BASE_CUBE_VERTS = [
+    (-1.0, -1.0, -1.0),
+    ( 1.0, -1.0, -1.0),
+    ( 1.0,  1.0, -1.0),
+    (-1.0,  1.0, -1.0),
+    (-1.0, -1.0,  1.0),
+    ( 1.0, -1.0,  1.0),
+    ( 1.0,  1.0,  1.0),
+    (-1.0,  1.0,  1.0),
+]
+
+CUBE_EDGES = [
+    (0, 1), (1, 2), (2, 3), (3, 0),
+    (4, 5), (5, 6), (6, 7), (7, 4),
+    (0, 4), (1, 5), (2, 6), (3, 7),
+]
+
+CUBE_FACES = [
+    ((4, 5, 6, 7), 1.00),
+    ((1, 0, 3, 2), 0.68),
+    ((5, 1, 2, 6), 0.85),
+    ((0, 4, 7, 3), 0.78),
+    ((3, 7, 6, 2), 1.12),
+    ((0, 1, 5, 4), 0.55),
+]
+
+COLOR_THEMES = {
+    "blue":   {"label": "Синий",   "rgb": (56, 189, 248),  "edge": "#bae6fd"},
+    "yellow": {"label": "Жёлтый",  "rgb": (250, 204, 21),  "edge": "#fef08a"},
+    "white":  {"label": "Белый",   "rgb": (241, 245, 249), "edge": "#ffffff"},
+    "seat":   {"label": "Сиденье", "rgb": (249, 115, 22),  "edge": "#fed7aa"},
+    "skin":   {"label": "Кожа",    "rgb": (253, 224, 71),  "edge": "#fef9c3"},
+    "torso":  {"label": "Торс",    "rgb": (37, 99, 235),   "edge": "#93c5fd"},
+    "legs":   {"label": "Ноги",    "rgb": (34, 197, 94),   "edge": "#86efac"},
+}
+
+PREFAB_TEMPLATES = {
+    "house": {
+        "label": "Дом",
+        "parts": [
+            (-2.0, 1.0,  2.0, 0.25, 1.0, 2.0, "white"),
+            ( 2.0, 1.0,  2.0, 0.25, 1.0, 2.0, "white"),
+            ( 0.0, 1.0,  4.0, 2.25, 1.0, 0.25, "white"),
+            (-1.4, 1.0,  0.0, 0.85, 1.0, 0.25, "white"),
+            ( 1.4, 1.0,  0.0, 0.85, 1.0, 0.25, "white"),
+            ( 0.0, 1.75, 0.0, 0.55, 0.25, 0.25, "white"),
+            ( 0.0, 2.2,  2.0, 2.35, 0.22, 2.25, "blue"),
+            ( 0.0, 2.6,  2.0, 1.65, 0.22, 1.55, "blue"),
+            ( 0.0, 3.0,  2.0, 0.90, 0.22, 0.85, "yellow"),
+        ],
+    },
+    "car": {
+        "label": "Машина",
+        "parts": [
+            ( 0.0, 0.75, 0.0, 1.10, 0.40, 2.20, "white"),
+            ( 0.0, 0.95, 0.10, 0.75, 0.28, 0.75, "seat"),
+            (-1.15, 0.42,  1.25, 0.24, 0.42, 0.42, "yellow"),
+            ( 1.15, 0.42,  1.25, 0.24, 0.42, 0.42, "yellow"),
+            (-1.15, 0.42, -1.25, 0.24, 0.42, 0.42, "yellow"),
+            ( 1.15, 0.42, -1.25, 0.24, 0.42, 0.42, "yellow"),
+        ],
+    },
+    "seat": {
+        "label": "Сиденье",
+        "parts": [
+            (0.0, 0.35, 0.0, 0.85, 0.35, 0.85, "seat"),
+        ],
+    },
+}
+
+
+def shade_rgb(rgb, factor):
+    r = max(0, min(255, int(rgb[0] * factor)))
+    g = max(0, min(255, int(rgb[1] * factor)))
+    b = max(0, min(255, int(rgb[2] * factor)))
+    return f"rgb({r}, {g}, {b})"
+
+
+class MusyaEngine:
+    def __init__(self) -> None:
+        doc = js.document
+        canvas = doc.getElementById("gameCanvas") or doc.querySelector("canvas")
+        if not canvas:
+            canvas = doc.createElement("canvas")
+            canvas.id = "gameCanvas"
+            doc.body.appendChild(canvas)
+
+        self.canvas = canvas
+        self._apply_page_styles(doc)
+        self._sync_canvas_size()
+        self.ctx = canvas.getContext("2d")
+
+        self.splash_timer = SPLASH_DURATION_FRAMES
+
+        self.cam_x = 0.0
+        self.cam_y = 4.5
+        self.cam_z = -11.0
+        self.cam_yaw = 0.0
+        self.cam_pitch = -0.25
+
+        self.cube_spin = 0.0
+        self.show_help = True
+        self.status_msg = "Обнова 1.4.1: баги исправлены"
+
+        self.color_key = "blue"
+        self.prefab_key = "house"
+        self.fly_mode = True
+        self.build_mode = True
+        self.spin_block_type = False
+        self.play_mode = False
+
+        self.player_x = 0.0
+        self.player_y = 0.0
+        self.player_z = 0.0
+        self.player_vx = 0.0
+        self.player_vz = 0.0
+        self.player_vy = 0.0
+        self.player_yaw = 0.0
+        self.player_on_ground = True
+        self.walk_phase = 0.0
+        self.land_squash = 0.0
+
+        self.seated_block_idx = None
+        self.seat_cooldown = 0
+
+        self.active_tool = "none"
+        self.selected_idx = None
+
+        self.placed_blocks = []
+        if not self._load_autosave():
+            self._init_starter_map()
+
+        self.joy_dx = 0.0
+        self.joy_dy = 0.0
+        self.joy_active = False
+        self.joy_max_r = 40.0
+        self.joy_zone = None
+        self.joy_knob = None
+
+        self.cam_turn_held = set()
+        self.block_action_held = set()
+
+        self.down_x = 0.0
+        self.down_y = 0.0
+        self.moved_during_tap = False
+
+        self._proxies = []
+        self.play_btn = None
+        self.fly_btn = None
+        self.build_btn = None
+        self.block_type_btn = None
+        self.tool_rot_btn = None
+        self.tool_size_btn = None
+        self.prefab_btn = None
+        self.block_pad = None
+        self.action_btn = None
+
+        self._create_top_ui(doc)
+        self._create_touch_controls(doc)
+        self._sync_ui_labels()
+
+        self.keys = set()
+        self._bind_events()
+        js.window.requestAnimationFrame(self._on_frame)
+
+    def _apply_page_styles(self, doc) -> None:
+        # Нормальный fullscreen-канвас без скролла и выделения текста.
+        try:
+            body = doc.body
+            body.style.margin = "0"
+            body.style.padding = "0"
+            body.style.overflow = "hidden"
+            body.style.background = "#000"
+            body.style.userSelect = "none"
+            body.style.webkitUserSelect = "none"
+            body.style.touchAction = "none"
+
+            c = self.canvas.style
+            c.display = "block"
+            c.position = "fixed"
+            c.left = "0"
+            c.top = "0"
+            c.width = "100vw"
+            c.height = "100vh"
+            c.touchAction = "none"
+            c.userSelect = "none"
+            c.webkitUserSelect = "none"
+        except Exception:
+            pass
+
+    def _append_prefab_at(self, key, ox, oy, oz, ry=0.0):
+        tpl = PREFAB_TEMPLATES.get(key)
+        if not tpl:
+            return
+        cos_y = math.cos(ry)
+        sin_y = math.sin(ry)
+        for dx, dy, dz, sx, sy, sz, col in tpl["parts"]:
+            rx = dx * cos_y + dz * sin_y
+            rz = -dx * sin_y + dz * cos_y
+            is_seat = (col == "seat")
+            self.placed_blocks.append(self._normalize_block({
+                "x": ox + rx, "y": oy + dy, "z": oz + rz,
+                "sx": sx, "sy": sy, "sz": sz,
+                "rx": 0.0, "ry": ry, "rz": 0.0,
+                "color_key": col, "is_seat": is_seat,
+            }))
+
+    def _init_starter_map(self):
+        self.placed_blocks.clear()
+        self._append_prefab_at("house", -5.0, 0.0, 6.0, ry=0.0)
+        self._append_prefab_at("car", 5.5, 0.0, 4.0, ry=0.0)
+
+    def _sync_canvas_size(self):
+        w = int(js.window.innerWidth or WIDTH)
+        h = int(js.window.innerHeight or HEIGHT)
+        if w > 0 and h > 0:
+            self.canvas.width = w
+            self.canvas.height = h
+
+    def _handle_resize(self, _event):
+        self._sync_canvas_size()
+
+    def _normalize_block(self, blk):
+        col = blk.get("color_key", "blue")
+        if col not in COLOR_THEMES:
+            col = "blue"
+        is_seat = bool(blk.get("is_seat", False) or col == "seat")
+        sy_val = float(blk.get("sy", 0.35 if is_seat else 1.0))
+        return {
+            "x": float(blk.get("x", 0.0)),
+            "y": float(blk.get("y", sy_val if is_seat else 1.0)),
+            "z": float(blk.get("z", 0.0)),
+            "sx": max(0.25, float(blk.get("sx", 0.85 if is_seat else 1.0))),
+            "sy": max(0.2, sy_val),
+            "sz": max(0.25, float(blk.get("sz", 0.85 if is_seat else 1.0))),
+            "rx": float(blk.get("rx", 0.0)),
+            "ry": float(blk.get("ry", 0.0)),
+            "rz": float(blk.get("rz", 0.0)),
+            "color_key": "seat" if is_seat else col,
+            "spinning": bool(blk.get("spinning", False)),
+            "phase": float(blk.get("phase", 0.0)),
+            "is_seat": is_seat,
+        }
+
+    def _load_autosave(self):
+        try:
+            raw = js.window.localStorage.getItem(STORAGE_MAIN_KEY)
+            if raw:
+                data = json.loads(str(raw))
+                if isinstance(data, list):
+                    self.placed_blocks = [self._normalize_block(item) for item in data if isinstance(item, dict)]
+                    self.status_msg = f"Загружено: {len(self.placed_blocks)} деталей"
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _save_blocks(self, _event=None):
+        try:
+            payload = json.dumps(self.placed_blocks, ensure_ascii=False)
+            js.window.localStorage.setItem(STORAGE_MAIN_KEY, payload)
+            self.status_msg = f"Сохранено ({len(self.placed_blocks)} шт.)"
+        except Exception:
+            self.status_msg = "Ошибка сохранения"
+
+    def _autosave_on_unload(self, _event=None):
+        # Тихая авто-сохранка при закрытии вкладки — чтобы не потерять карту.
+        try:
+            payload = json.dumps(self.placed_blocks, ensure_ascii=False)
+            js.window.localStorage.setItem(STORAGE_MAIN_KEY, payload)
+        except Exception:
+            pass
+
+    def _save_as_blocks(self, _event=None):
+        try:
+            slot_name = js.window.prompt("Шаг 1/2 — Название проекта:", "musya_1_4")
+            if not slot_name:
+                self.status_msg = "Отменено"
+                return
+            clean_name = str(slot_name).strip()
+            if not clean_name:
+                return
+
+            place = js.window.prompt(
+                "Шаг 2/2 — Куда сохранить?\n"
+                "1 — В слот внутри Musya Engine\n"
+                "2 — Показать код карты для копирования",
+                "1",
+            )
+            if not place:
+                self.status_msg = "Отменено"
+                return
+
+            payload = json.dumps(self.placed_blocks, ensure_ascii=False)
+            js.window.localStorage.setItem(STORAGE_MAIN_KEY, payload)
+
+            if str(place).strip() == "2":
+                js.window.prompt(f"Скопируй код проекта «{clean_name}»:", payload)
+                self.status_msg = f"Код «{clean_name}» готов"
+            else:
+                slots_raw = js.window.localStorage.getItem(STORAGE_SLOTS_KEY)
+                slots = {}
+                if slots_raw:
+                    parsed = json.loads(str(slots_raw))
+                    if isinstance(parsed, dict):
+                        slots = parsed
+                slots[clean_name] = self.placed_blocks
+                js.window.localStorage.setItem(STORAGE_SLOTS_KEY, json.dumps(slots, ensure_ascii=False))
+                self.status_msg = f"Сохранено в слот «{clean_name}»"
+        except Exception:
+            self.status_msg = "Ошибка сохранения"
+
+    def _load_slot_or_code(self, _event=None):
+        try:
+            slots_raw = js.window.localStorage.getItem(STORAGE_SLOTS_KEY)
+            slots = {}
+            if slots_raw:
+                parsed = json.loads(str(slots_raw))
+                if isinstance(parsed, dict):
+                    slots = parsed
+
+            names = ", ".join(slots.keys()) if slots else "пока пусто"
+            ans = js.window.prompt(f"Имя слота ({names})\nили код карты [...]:", "musya_1_4")
+            if not ans:
+                return
+            text = str(ans).strip()
+            if text.startswith("["):
+                arr = json.loads(text)
+                if isinstance(arr, list):
+                    self.placed_blocks = [self._normalize_block(b) for b in arr if isinstance(b, dict)]
+                    self.selected_idx = None
+                    self.seated_block_idx = None
+                    self.status_msg = f"Загружено из кода ({len(self.placed_blocks)} шт.)"
+            elif text in slots:
+                self.placed_blocks = [self._normalize_block(b) for b in slots[text] if isinstance(b, dict)]
+                self.selected_idx = None
+                self.seated_block_idx = None
+                self.status_msg = f"Открыт слот «{text}»"
+            else:
+                self.status_msg = f"Слот «{text}» не найден"
+        except Exception:
+            self.status_msg = "Ошибка загрузки"
+
+    def _respawn_player(self):
+        self.seated_block_idx = None
+        self.seat_cooldown = 20
+        self.player_x = 0.0
+        self.player_y = 0.0
+        self.player_z = 0.0
+        self.player_vx = 0.0
+        self.player_vz = 0.0
+        self.player_vy = 0.0
+        self.player_on_ground = True
+        self.land_squash = 0.0
+
+    def _toggle_play_mode(self, _event=None):
+        self.play_mode = not self.play_mode
+        if self.play_mode:
+            self.active_tool = "none"
+            self.selected_idx = None
+            self._respawn_player()
+            self.cam_pitch = -0.22
+            self.status_msg = "PLAY: гуляй, садись в машину/сиденье, не падай в пустоту!"
+        else:
+            self.seated_block_idx = None
+            self.status_msg = "СТУДИЯ: строй и ставь пресеты"
+        self._sync_ui_labels()
+
+    def _stand_up_from_seat(self):
+        if self.seated_block_idx is not None:
+            self.seated_block_idx = None
+            self.seat_cooldown = 35
+            self.player_vy = 0.26
+            self.player_on_ground = False
+            self.status_msg = "Встал с сиденья"
+
+    def _jump_player(self):
+        if not self.play_mode:
+            return
+        if self.seated_block_idx is not None:
+            self._stand_up_from_seat()
+            return
+        if self.player_on_ground:
+            self.player_vy = 0.36
+            self.player_on_ground = False
+            self.land_squash = 0.0
+
+    def _on_action_btn_down(self, event=None):
+        if event is not None:
+            try:
+                event.stopPropagation()
+            except Exception:
+                pass
+        if self.splash_timer > 0:
+            self.splash_timer = 0
+            return
+        if self.play_mode:
+            self._jump_player()
+        else:
+            self._place_block()
+
+    def _set_color(self, key):
+        if key in COLOR_THEMES:
+            self.color_key = key
+            if self.selected_idx is not None and 0 <= self.selected_idx < len(self.placed_blocks):
+                blk = self.placed_blocks[self.selected_idx]
+                blk["color_key"] = key
+                blk["is_seat"] = (key == "seat")
+
+    def _cycle_prefab(self, _event=None):
+        order = ["house", "car", "seat"]
+        idx = order.index(self.prefab_key) if self.prefab_key in order else 0
+        self.prefab_key = order[(idx + 1) % len(order)]
+        self._sync_ui_labels()
+        self.status_msg = f"Пресет: {PREFAB_TEMPLATES[self.prefab_key]['label']}"
+
+    def _place_prefab(self, _event=None):
+        if self.play_mode:
+            return
+        tx, ty, tz = self._get_target_spot()
+        base_y = 0.0 if ty <= 1.0 else max(0.0, ty - 1.0)
+        before = len(self.placed_blocks)
+        self._append_prefab_at(self.prefab_key, tx, base_y, tz, ry=self.cam_yaw)
+        added = len(self.placed_blocks) - before
+        if added > 0:
+            self.selected_idx = len(self.placed_blocks) - 1
+        tpl_label = PREFAB_TEMPLATES.get(self.prefab_key, PREFAB_TEMPLATES["house"])["label"]
+        self.status_msg = f"Поставлено: {tpl_label} (+{added})"
+
+    def _toggle_fly(self, _event=None):
+        self.fly_mode = not self.fly_mode
+        if not self.fly_mode and self.cam_y < 1.8:
+            self.cam_y = 1.8
+        self._sync_ui_labels()
+
+    def _toggle_build(self, _event=None):
+        self.build_mode = not self.build_mode
+        self._sync_ui_labels()
+
+    def _toggle_block_type(self, _event=None):
+        self.spin_block_type = not self.spin_block_type
+        if self.selected_idx is not None and 0 <= self.selected_idx < len(self.placed_blocks):
+            blk = self.placed_blocks[self.selected_idx]
+            blk["spinning"] = self.spin_block_type
+            blk["phase"] = self.cube_spin
+        self._sync_ui_labels()
+
+    def _select_tool(self, tool_name):
+        if self.play_mode:
+            return
+        self.active_tool = "none" if self.active_tool == tool_name else tool_name
+        if self.active_tool != "none" and self.selected_idx is None and self.placed_blocks:
+            self.selected_idx = len(self.placed_blocks) - 1
+        self._sync_ui_labels()
+        if self.active_tool == "resize":
+            self.status_msg = "Размер: жми ▲ ▼ ◀ ▶ по центру"
+        elif self.active_tool == "rotate":
+            self.status_msg = "Крутить: жми ▲ ▼ ◀ ▶ по центру"
+        else:
+            self.status_msg = "Инструмент выключен"
+
+    def _get_target_spot(self):
+        dist = 5.5
+        dx = math.sin(self.cam_yaw) * math.cos(self.cam_pitch) * dist
+        dy = math.sin(self.cam_pitch) * dist
+        dz = math.cos(self.cam_yaw) * math.cos(self.cam_pitch) * dist
+
+        snap_x = round((self.cam_x + dx) / GRID_STEP) * GRID_STEP
+        snap_z = round((self.cam_z + dz) / GRID_STEP) * GRID_STEP
+        snap_y = max(0.35, round((self.cam_y + dy) / 2.0) * 2.0)
+        return snap_x, snap_y, snap_z
+
+    def _place_block(self, _event=None):
+        if self.play_mode:
+            return
+        if not self.build_mode:
+            self.build_mode = True
+            self._sync_ui_labels()
+
+        tx, ty, tz = self._get_target_spot()
+        if math.hypot(tx - self.cam_x, tz - self.cam_z) < 1.2 and abs(ty - self.cam_y) < 1.2:
+            return
+
+        is_seat = self.color_key == "seat"
+        new_blk = self._normalize_block({
+            "x": tx,
+            "y": 0.35 if (is_seat and ty <= 1.0) else ty,
+            "z": tz,
+            "sx": 0.85 if is_seat else 1.0,
+            "sy": 0.35 if is_seat else 1.0,
+            "sz": 0.85 if is_seat else 1.0,
+            "rx": 0.0, "ry": 0.0, "rz": 0.0,
+            "color_key": self.color_key,
+            "spinning": self.spin_block_type,
+            "phase": self.cube_spin,
+            "is_seat": is_seat,
+        })
+        self.placed_blocks.append(new_blk)
+        self.selected_idx = len(self.placed_blocks) - 1
+        self.status_msg = f"Поставлено #{self.selected_idx + 1}"
+
+    def _clear_blocks(self, _event=None):
+        self.selected_idx = None
+        self._init_starter_map()
+        if self.play_mode:
+            self._respawn_player()
+        self.status_msg = "Сброшено на стартовую карту (дом + машина)"
+
+    def _sync_ui_labels(self):
+        if self.play_btn:
+            if self.play_mode:
+                self.play_btn.textContent = "⏹ Стоп (Студия)"
+                self.play_btn.style.background = "#dc2626"
+                self.play_btn.style.border = "1.5px solid #fca5a5"
+            else:
+                self.play_btn.textContent = "▶ Play (Играть)"
+                self.play_btn.style.background = "#16a34a"
+                self.play_btn.style.border = "1.5px solid #86efac"
+
+        if self.action_btn:
+            if self.play_mode:
+                self.action_btn.textContent = "⬆"
+                self.action_btn.title = "Прыжок / Встать"
+                self.action_btn.style.background = "linear-gradient(145deg, #3b82f6, #1d4ed8)"
+                self.action_btn.style.border = "2.5px solid #bfdbfe"
+            else:
+                self.action_btn.textContent = "🧊+"
+                self.action_btn.title = "Поставить блок"
+                self.action_btn.style.background = "linear-gradient(145deg, #22c55e, #15803d)"
+                self.action_btn.style.border = "2.5px solid #bbf7d0"
+
+        if self.fly_btn:
+            self.fly_btn.textContent = f"Полёт: {'ВКЛ' if self.fly_mode else 'ВЫКЛ'}"
+        if self.build_btn:
+            self.build_btn.textContent = f"Стройка: {'ВКЛ' if self.build_mode else 'ВЫКЛ'}"
+        if self.block_type_btn:
+            kind = "Крутящийся" if self.spin_block_type else "Обычный"
+            self.block_type_btn.textContent = f"Блок: {kind}"
+        if self.tool_rot_btn:
+            active = self.active_tool == "rotate"
+            self.tool_rot_btn.textContent = "Крутить [АКТ]" if active else "Крутить"
+            self.tool_rot_btn.style.background = "#7c3aed" if active else "rgba(30, 41, 59, 0.92)"
+        if self.tool_size_btn:
+            active = self.active_tool == "resize"
+            self.tool_size_btn.textContent = "Размер [АКТ]" if active else "Размер"
+            self.tool_size_btn.style.background = "#d97706" if active else "rgba(30, 41, 59, 0.92)"
+        if self.prefab_btn:
+            p_label = PREFAB_TEMPLATES.get(self.prefab_key, PREFAB_TEMPLATES["house"])["label"]
+            self.prefab_btn.textContent = f"Пресет: {p_label}"
+        if self.block_pad:
+            show_pad = (not self.play_mode) and (self.active_tool in ("rotate", "resize"))
+            self.block_pad.style.display = "grid" if show_pad else "none"
+
+    def _make_btn(self, doc, label, bg, fg, border, callback):
+        btn = doc.createElement("button")
+        btn.type = "button"
+        btn.textContent = label
+        btn.style.padding = "5px 8px"
+        btn.style.borderRadius = "9px"
+        btn.style.border = f"1.5px solid {border}"
+        btn.style.background = bg
+        btn.style.color = fg
+        btn.style.fontFamily = "system-ui, sans-serif"
+        btn.style.fontSize = "11px"
+        btn.style.fontWeight = "800"
+        btn.style.cursor = "pointer"
+        btn.style.userSelect = "none"
+        btn.style.touchAction = "manipulation"
+
+        proxy = create_proxy(callback)
+        self._proxies.append(proxy)
+        btn.addEventListener("click", proxy)
+        return btn
+
+    def _create_top_ui(self, doc):
+        existing_panel = doc.getElementById("musyaEnginePanel")
+        if existing_panel:
+            parent = existing_panel.parentNode
+            if parent:
+                parent.removeChild(existing_panel)
+
+        panel = doc.createElement("div")
+        panel.id = "musyaEnginePanel"
+        panel.style.position = "fixed"
+        panel.style.top = "8px"
+        panel.style.left = "8px"
+        panel.style.right = "8px"
+        panel.style.zIndex = "999"
+        panel.style.display = "flex"
+        panel.style.flexWrap = "wrap"
+        panel.style.gap = "5px"
+        panel.style.alignItems = "center"
+        panel.style.pointerEvents = "none"
+
+        def wrap(btn):
+            # Только кнопки кликабельны, остальное пусть проваливается.
+            btn.style.pointerEvents = "auto"
+            return btn
+
+        panel.appendChild(wrap(self._make_btn(
+            doc, f"{ENGINE_NAME} v{ENGINE_TAG}",
+            "rgba(15, 23, 42, 0.92)", "#e0f2fe", "#38bdf8", self._toggle_help,
+        )))
+
+        self.play_btn = self._make_btn(
+            doc, "▶ Play (Играть)", "#16a34a", "#ffffff", "#86efac", self._toggle_play_mode,
+        )
+        panel.appendChild(wrap(self.play_btn))
+
+        for key, title, bg, fg in [
+            ("blue", "Синий", "#2563eb", "#ffffff"),
+            ("yellow", "Жёлтый", "#eab308", "#0f172a"),
+            ("white", "Белый", "#f8fafc", "#0f172a"),
+        ]:
+            panel.appendChild(wrap(self._make_btn(
+                doc, title, bg, fg, "rgba(255, 255, 255, 0.35)",
+                lambda _ev, k=key: self._set_color(k),
+            )))
+
+        self.tool_rot_btn = self._make_btn(
+            doc, "Крутить", "rgba(30, 41, 59, 0.92)", "#ede9fe", "#a78bfa",
+            lambda _ev: self._select_tool("rotate"),
+        )
+        panel.appendChild(wrap(self.tool_rot_btn))
+
+        self.tool_size_btn = self._make_btn(
+            doc, "Размер", "rgba(30, 41, 59, 0.92)", "#fef3c7", "#fbbf24",
+            lambda _ev: self._select_tool("resize"),
+        )
+        panel.appendChild(wrap(self.tool_size_btn))
+
+        self.prefab_btn = self._make_btn(
+            doc, "Пресет: Дом", "rgba(30, 41, 59, 0.92)", "#a7f3d0", "#34d399", self._cycle_prefab,
+        )
+        panel.appendChild(wrap(self.prefab_btn))
+
+        panel.appendChild(wrap(self._make_btn(
+            doc, "+ Пресет", "#059669", "#ffffff", "#6ee7b7", self._place_prefab,
+        )))
+        panel.appendChild(wrap(self._make_btn(
+            doc, "Сохранить", "#0284c7", "#ffffff", "#7dd3fc", self._save_blocks,
+        )))
+        panel.appendChild(wrap(self._make_btn(
+            doc, "Сохранить как", "#0369a1", "#ffffff", "#bae6fd", self._save_as_blocks,
+        )))
+        panel.appendChild(wrap(self._make_btn(
+            doc, "Загрузить", "#1e40af", "#dbeafe", "#93c5fd", self._load_slot_or_code,
+        )))
+
+        self.fly_btn = self._make_btn(
+            doc, "Полёт: ВКЛ", "rgba(30, 41, 59, 0.92)", "#7dd3fc", "#38bdf8", self._toggle_fly,
+        )
+        panel.appendChild(wrap(self.fly_btn))
+
+        self.build_btn = self._make_btn(
+            doc, "Стройка: ВКЛ", "rgba(30, 41, 59, 0.92)", "#fde68a", "#f59e0b", self._toggle_build,
+        )
+        panel.appendChild(wrap(self.build_btn))
+
+        self.block_type_btn = self._make_btn(
+            doc, "Блок: Обычный", "rgba(30, 41, 59, 0.92)", "#f8fafc", "#94a3b8", self._toggle_block_type,
+        )
+        panel.appendChild(wrap(self.block_type_btn))
+
+        panel.appendChild(wrap(self._make_btn(
+            doc, "Сброс", "rgba(127, 29, 29, 0.9)", "#fecaca", "#f87171", self._clear_blocks,
+        )))
+
+        doc.body.appendChild(panel)
+
+    def _make_held_btn(self, doc, symbol, target_set, direction, border, bg):
+        btn = doc.createElement("button")
+        btn.type = "button"
+        btn.textContent = symbol
+        btn.style.pointerEvents = "auto"
+        btn.style.width = "40px"
+        btn.style.height = "40px"
+        btn.style.borderRadius = "11px"
+        btn.style.border = f"1.5px solid {border}"
+        btn.style.background = bg
+        btn.style.color = "#ffffff"
+        btn.style.fontSize = "15px"
+        btn.style.fontWeight = "900"
+        btn.style.cursor = "pointer"
+        btn.style.touchAction = "none"
+        btn.style.userSelect = "none"
+
+        def on_down(ev, s=target_set, d=direction):
+            ev.stopPropagation()
+            try:
+                ev.preventDefault()
+            except Exception:
+                pass
+            s.add(d)
+
+        def on_up(ev, s=target_set, d=direction):
+            ev.stopPropagation()
+            s.discard(d)
+
+        p_down = create_proxy(on_down)
+        p_up = create_proxy(on_up)
+        self._proxies.extend([p_down, p_up])
+        btn.addEventListener("pointerdown", p_down)
+        btn.addEventListener("pointerup", p_up)
+        btn.addEventListener("pointerleave", p_up)
+        btn.addEventListener("pointercancel", p_up)
+        return btn
+
+    def _create_touch_controls(self, doc):
+        existing_pad = doc.getElementById("musyaTouchPad")
+        if existing_pad:
+            parent = existing_pad.parentNode
+            if parent:
+                parent.removeChild(existing_pad)
+
+        pad = doc.createElement("div")
+        pad.id = "musyaTouchPad"
+        pad.style.position = "fixed"
+        pad.style.left = "0"
+        pad.style.right = "0"
+        pad.style.bottom = "14px"
+        pad.style.padding = "0 12px"
+        pad.style.display = "flex"
+        pad.style.justifyContent = "space-between"
+        pad.style.alignItems = "flex-end"
+        pad.style.pointerEvents = "none"
+        pad.style.zIndex = "999"
+
+        zone = doc.createElement("div")
+        zone.style.pointerEvents = "auto"
+        zone.style.width = "112px"
+        zone.style.height = "112px"
+        zone.style.borderRadius = "50%"
+        zone.style.background = "rgba(15, 23, 42, 0.72)"
+        zone.style.border = "2px solid rgba(148, 163, 184, 0.65)"
+        zone.style.position = "relative"
+        zone.style.touchAction = "none"
+        zone.style.userSelect = "none"
+
+        knob = doc.createElement("div")
+        knob.style.position = "absolute"
+        knob.style.left = "50%"
+        knob.style.top = "50%"
+        knob.style.width = "44px"
+        knob.style.height = "44px"
+        knob.style.marginLeft = "-22px"
+        knob.style.marginTop = "-22px"
+        knob.style.borderRadius = "50%"
+        knob.style.background = "radial-gradient(circle at 35% 35%, #38bdf8, #0284c7)"
+        knob.style.border = "2px solid #e0f2fe"
+        knob.style.pointerEvents = "none"
+
+        zone.appendChild(knob)
+        self.joy_zone = zone
+        self.joy_knob = knob
+
+        b_pad = doc.createElement("div")
+        b_pad.style.display = "none"
+        b_pad.style.gridTemplateColumns = "40px 40px 40px"
+        b_pad.style.gridTemplateRows = "40px 40px"
+        b_pad.style.gap = "4px"
+        b_pad.style.pointerEvents = "none"
+        self.block_pad = b_pad
+
+        b_e1 = doc.createElement("div")
+        b_up = self._make_held_btn(doc, "▲", self.block_action_held, "up", "#fbbf24", "rgba(120, 53, 15, 0.88)")
+        b_e2 = doc.createElement("div")
+        b_left = self._make_held_btn(doc, "◀", self.block_action_held, "left", "#fbbf24", "rgba(120, 53, 15, 0.88)")
+        b_down = self._make_held_btn(doc, "▼", self.block_action_held, "down", "#fbbf24", "rgba(120, 53, 15, 0.88)")
+        b_right = self._make_held_btn(doc, "▶", self.block_action_held, "right", "#fbbf24", "rgba(120, 53, 15, 0.88)")
+
+        for item in (b_e1, b_up, b_e2, b_left, b_down, b_right):
+            b_pad.appendChild(item)
+
+        right_box = doc.createElement("div")
+        right_box.style.display = "flex"
+        right_box.style.alignItems = "flex-end"
+        right_box.style.gap = "8px"
+        right_box.style.pointerEvents = "none"
+
+        c_pad = doc.createElement("div")
+        c_pad.style.display = "grid"
+        c_pad.style.gridTemplateColumns = "40px 40px 40px"
+        c_pad.style.gridTemplateRows = "40px 40px"
+        c_pad.style.gap = "4px"
+        c_pad.style.pointerEvents = "none"
+
+        c_e1 = doc.createElement("div")
+        c_up = self._make_held_btn(doc, "▲", self.cam_turn_held, "up", "#93c5fd", "rgba(15, 23, 42, 0.85)")
+        c_e2 = doc.createElement("div")
+        c_left = self._make_held_btn(doc, "◀", self.cam_turn_held, "left", "#93c5fd", "rgba(15, 23, 42, 0.85)")
+        c_down = self._make_held_btn(doc, "▼", self.cam_turn_held, "down", "#93c5fd", "rgba(15, 23, 42, 0.85)")
+        c_right = self._make_held_btn(doc, "▶", self.cam_turn_held, "right", "#93c5fd", "rgba(15, 23, 42, 0.85)")
+
+        for item in (c_e1, c_up, c_e2, c_left, c_down, c_right):
+            c_pad.appendChild(item)
+
+        act_btn = doc.createElement("button")
+        act_btn.type = "button"
+        act_btn.textContent = "🧊+"
+        act_btn.style.pointerEvents = "auto"
+        act_btn.style.width = "68px"
+        act_btn.style.height = "68px"
+        act_btn.style.borderRadius = "20px"
+        act_btn.style.color = "#ffffff"
+        act_btn.style.fontSize = "24px"
+        act_btn.style.fontWeight = "900"
+        act_btn.style.cursor = "pointer"
+        act_btn.style.touchAction = "none"
+        act_btn.style.userSelect = "none"
+        self.action_btn = act_btn
+
+        on_act = create_proxy(self._on_action_btn_down)
+        self._proxies.append(on_act)
+        act_btn.addEventListener("pointerdown", on_act)
+
+        right_box.appendChild(c_pad)
+        right_box.appendChild(act_btn)
+
+        pad.appendChild(zone)
+        pad.appendChild(b_pad)
+        pad.appendChild(right_box)
+        doc.body.appendChild(pad)
+
+    def _update_joy_from_point(self, client_x, client_y):
+        if not self.joy_zone or not self.joy_knob:
+            return
+        rect = self.joy_zone.getBoundingClientRect()
+        cx = float(rect.left) + float(rect.width) * 0.5
+        cy = float(rect.top) + float(rect.height) * 0.5
+        vx = client_x - cx
+        vy = client_y - cy
+        dist = math.hypot(vx, vy)
+        if dist > self.joy_max_r and dist > 0:
+            vx = (vx / dist) * self.joy_max_r
+            vy = (vy / dist) * self.joy_max_r
+        self.joy_knob.style.transform = f"translate({vx}px, {vy}px)"
+        self.joy_dx = vx / self.joy_max_r
+        self.joy_dy = vy / self.joy_max_r
+
+    def _reset_joy(self):
+        self.joy_active = False
+        self.joy_dx = 0.0
+        self.joy_dy = 0.0
+        if self.joy_knob:
+            self.joy_knob.style.transform = "translate(0px, 0px)"
+
+    def _on_joy_down(self, event):
+        event.stopPropagation()
+        if self.splash_timer > 0:
+            self.splash_timer = 0
+            return
+        self.joy_active = True
+        try:
+            self.joy_zone.setPointerCapture(event.pointerId)
+        except Exception:
+            pass
+        self._update_joy_from_point(float(event.clientX), float(event.clientY))
+
+    def _pick_block_at(self, sx, sy):
+        best_idx = None
+        best_depth = float("inf")
+        for idx, blk in enumerate(self.placed_blocks):
+            verts = self._build_block_verts(blk, extra_spin=0.0)
+            pts_2d = []
+            depths = []
+            for wx, wy, wz in verts:
+                cx, cy, cz = self.to_camera_space(wx, wy, wz)
+                if cz <= NEAR_Z:
+                    continue
+                pr = self.project_cam(cx, cy, cz)
+                if pr:
+                    pts_2d.append(pr)
+                    depths.append(cz)
+            if not pts_2d:
+                continue
+            min_x = min(p[0] for p in pts_2d)
+            max_x = max(p[0] for p in pts_2d)
+            min_y = min(p[1] for p in pts_2d)
+            max_y = max(p[1] for p in pts_2d)
+            pad = 14.0
+            if (min_x - pad) <= sx <= (max_x + pad) and (min_y - pad) <= sy <= (max_y + pad):
+                avg_d = sum(depths) / len(depths)
+                if avg_d < best_depth:
+                    best_depth = avg_d
+                    best_idx = idx
+        return best_idx
+
+    def _on_canvas_down(self, event):
+        if self.splash_timer > 0:
+            self.splash_timer = 0
+            return
+        self.down_x = float(event.clientX)
+        self.down_y = float(event.clientY)
+        self.moved_during_tap = False
+
+    def _on_pointer_move(self, event):
+        x = float(event.clientX)
+        y = float(event.clientY)
+        if self.joy_active:
+            self._update_joy_from_point(x, y)
+            return
+        if math.hypot(x - self.down_x, y - self.down_y) > 8.0:
+            self.moved_during_tap = True
+
+    def _on_pointer_up(self, event):
+        was_joy = self.joy_active
+        if was_joy:
+            self._reset_joy()
+        if self.splash_timer > 0:
+            return
+        if self.play_mode:
+            return
+        if was_joy:
+            return  # не выбираем блок после отпускания джойстика
+
+        # Клик мог прийти по кнопке UI — тогда target не canvas и выбирать не надо.
+        try:
+            target = getattr(event, "target", None)
+            if target is not None and target is not self.canvas:
+                try:
+                    if str(getattr(target, "id", "")) != str(self.canvas.id):
+                        return
+                except Exception:
+                    return
+        except Exception:
+            pass
+
+        if self.moved_during_tap:
+            return
+
+        x = float(event.clientX)
+        y = float(event.clientY)
+        hit_idx = self._pick_block_at(x, y)
+        if hit_idx is not None:
+            self.selected_idx = hit_idx
+            self.status_msg = f"Выбран блок #{hit_idx + 1}"
+
+    def _bind_events(self):
+        self._on_keydown = create_proxy(self._handle_keydown)
+        self._on_keyup = create_proxy(self._handle_keyup)
+        self._on_resize = create_proxy(self._handle_resize)
+        self._on_frame = create_proxy(self._loop)
+        self._on_unload = create_proxy(self._autosave_on_unload)
+
+        p_joy_down = create_proxy(self._on_joy_down)
+        p_move = create_proxy(self._on_pointer_move)
+        p_up = create_proxy(self._on_pointer_up)
+        p_cam_down = create_proxy(self._on_canvas_down)
+        self._proxies.extend([p_joy_down, p_move, p_up, p_cam_down])
+
+        if self.joy_zone:
+            self.joy_zone.addEventListener("pointerdown", p_joy_down)
+        self.canvas.addEventListener("pointerdown", p_cam_down)
+        js.window.addEventListener("pointermove", p_move)
+        js.window.addEventListener("pointerup", p_up)
+        js.window.addEventListener("pointercancel", p_up)
+
+        js.window.addEventListener("keydown", self._on_keydown)
+        js.window.addEventListener("keyup", self._on_keyup)
+        js.window.addEventListener("resize", self._on_resize)
+        js.window.addEventListener("beforeunload", self._on_unload)
+
+    def _toggle_help(self, _event=None):
+        self.show_help = not self.show_help
+
+    def _handle_keydown(self, event):
+        if self.splash_timer > 0:
+            self.splash_timer = 0
+            return
+        key = str(event.key).lower()
+
+        # Не даём странице скроллиться/выделять текст при использовании наших клавиш.
+        if key in (" ", "arrowleft", "arrowright", "arrowup", "arrowdown"):
+            try:
+                event.preventDefault()
+            except Exception:
+                pass
+
+        self.keys.add(key)
+        if key == " " and self.play_mode:
+            self._jump_player()
+        elif key == "f" and not self.play_mode:
+            self._toggle_fly()
+        elif key == "b" and not self.play_mode:
+            self._toggle_build()
+        elif key == "t" and not self.play_mode:
+            self._toggle_block_type()
+        elif key == "g" and not self.play_mode:
+            self._place_block()
+        elif key == "r" and not self.play_mode:
+            self._select_tool("rotate")
+        elif key == "z" and not self.play_mode:
+            self._select_tool("resize")
+        elif key == "p":
+            self._toggle_play_mode()
+
+    def _handle_keyup(self, event):
+        key = str(event.key).lower()
+        self.keys.discard(key)
+
+    @staticmethod
+    def rotate_x(x, y, z, angle):
+        c = math.cos(angle)
+        s = math.sin(angle)
+        return x, y * c - z * s, y * s + z * c
+
+    @staticmethod
+    def rotate_y(x, y, z, angle):
+        c = math.cos(angle)
+        s = math.sin(angle)
+        return x * c + z * s, y, -x * s + z * c
+
+    @staticmethod
+    def rotate_z(x, y, z, angle):
+        c = math.cos(angle)
+        s = math.sin(angle)
+        return x * c - y * s, x * s + y * c, z
+
+    def to_camera_space(self, wx, wy, wz):
+        dx = wx - self.cam_x
+        dy = wy - self.cam_y
+        dz = wz - self.cam_z
+        # Обратная трансформация: сначала снимаем yaw, потом pitch.
+        # ВАЖНО: знак pitch должен быть +cam_pitch (а не -cam_pitch) —
+        # иначе «вверх» и «вниз» инвертированы (был баг).
+        dx, dy, dz = self.rotate_y(dx, dy, dz, -self.cam_yaw)
+        dx, dy, dz = self.rotate_x(dx, dy, dz, self.cam_pitch)
+        return dx, dy, dz
+
+    def project_cam(self, dx, dy, dz):
+        if dz <= NEAR_Z:
+            return None
+        w = float(self.canvas.width or WIDTH)
+        h = float(self.canvas.height or HEIGHT)
+        scale = FOV * (h / 520.0)
+        sx = w * 0.5 + (dx * scale) / dz
+        sy = h * 0.5 - (dy * scale) / dz
+        return sx, sy
+
+    def draw_segment(self, p1, p2, color, line_width=2.0):
+        c1 = self.to_camera_space(*p1)
+        c2 = self.to_camera_space(*p2)
+        s1 = self.project_cam(*c1)
+        s2 = self.project_cam(*c2)
+        if s1 and s2:
+            self.ctx.strokeStyle = color
+            self.ctx.lineWidth = line_width
+            self.ctx.beginPath()
+            self.ctx.moveTo(s1[0], s1[1])
+            self.ctx.lineTo(s2[0], s2[1])
+            self.ctx.stroke()
+
+    def _draw_splash_screen(self, w, h):
+        self.ctx.fillStyle = "#000000"
+        self.ctx.fillRect(0, 0, w, h)
+
+        self.ctx.save()
+        self.ctx.textAlign = "center"
+        self.ctx.textBaseline = "middle"
+
+        self.ctx.fillStyle = "#38bdf8"
+        self.ctx.font = "bold 20px sans-serif"
+        self.ctx.fillText(f"{ENGINE_NAME} v{ENGINE_TAG} • {STUDIO_CREDIT}", w * 0.5, h * 0.36)
+
+        self.ctx.fillStyle = "#f8fafc"
+        self.ctx.font = "bold 15px sans-serif"
+        self.ctx.fillText(
+            "Musya Engine не имеет ничего общего с Roblox Studio.",
+            w * 0.5, h * 0.47,
+        )
+
+        self.ctx.fillStyle = "#cbd5e1"
+        self.ctx.font = "14px sans-serif"
+        self.ctx.fillText(
+            "Это отдельный свободный конструктор и рендер от Musya Studio.",
+            w * 0.5, h * 0.54,
+        )
+
+        self.ctx.fillStyle = "#64748b"
+        self.ctx.font = "12px monospace"
+        self.ctx.fillText("Нажми на экран, чтобы продолжить...", w * 0.5, h * 0.66)
+
+        self.ctx.restore()
+
+    def _draw_baseplate(self):
+        h_ext = BASEPLATE_HALF
+        corners = [
+            (-h_ext, 0.0,  h_ext),
+            ( h_ext, 0.0,  h_ext),
+            ( h_ext, 0.0, -h_ext),
+            (-h_ext, 0.0, -h_ext),
+        ]
+        proj = [self.project_cam(*self.to_camera_space(*c)) for c in corners]
+        if all(p is not None for p in proj):
+            self.ctx.fillStyle = "#64748b"
+            self.ctx.beginPath()
+            self.ctx.moveTo(proj[0][0], proj[0][1])
+            for p in proj[1:]:
+                self.ctx.lineTo(p[0], p[1])
+            self.ctx.closePath()
+            self.ctx.fill()
+
+        self.draw_segment((-h_ext, 0.01, -h_ext), (h_ext, 0.01, -h_ext), "#94a3b8", 2.0)
+        self.draw_segment((h_ext, 0.01, -h_ext), (h_ext, 0.01, h_ext), "#94a3b8", 2.0)
+        self.draw_segment((h_ext, 0.01, h_ext), (-h_ext, 0.01, h_ext), "#94a3b8", 2.0)
+        self.draw_segment((-h_ext, 0.01, h_ext), (-h_ext, 0.01, -h_ext), "#94a3b8", 2.0)
+
+    def _draw_block_gizmo(self, blk):
+        bx, by, bz = blk["x"], blk["y"], blk["z"]
+        sx, sy, sz = blk["sx"], blk["sy"], blk["sz"]
+        axis_len = max(sx, sy, sz) + 1.2
+        self.draw_segment((bx - axis_len, by, bz), (bx + axis_len, by, bz), "#ef4444", 2.2)
+        self.draw_segment((bx, by - axis_len, bz), (bx, by + axis_len, bz), "#22c55e", 2.2)
+        self.draw_segment((bx, by, bz - axis_len), (bx, by, bz + axis_len), "#3b82f6", 2.2)
+
+    def _build_block_verts(self, blk, extra_spin=0.0):
+        sx = blk.get("sx", 1.0)
+        sy = blk.get("sy", 1.0)
+        sz = blk.get("sz", 1.0)
+        rx = blk.get("rx", 0.0)
+        ry = blk.get("ry", 0.0) + extra_spin
+        rz = blk.get("rz", 0.0)
+        bx = blk.get("x", 0.0)
+        by = blk.get("y", 1.0)
+        bz = blk.get("z", 0.0)
+
+        verts = []
+        for vx, vy, vz in BASE_CUBE_VERTS:
+            px = vx * sx
+            py = vy * sy
+            pz = vz * sz
+            px, py, pz = self.rotate_x(px, py, pz, rx)
+            px, py, pz = self.rotate_y(px, py, pz, ry)
+            px, py, pz = self.rotate_z(px, py, pz, rz)
+            verts.append((bx + px, by + py, bz + pz))
+        return verts
+
+    def draw_colored_cube(self, world_verts, color_key, wire_only=False, selected=False):
+        theme = COLOR_THEMES.get(color_key, COLOR_THEMES["blue"])
+        base_rgb = theme["rgb"]
+
+        if not wire_only:
+            cam_verts = [self.to_camera_space(x, y, z) for x, y, z in world_verts]
+            face_items = []
+
+            for indices, shade in CUBE_FACES:
+                pts_cam = [cam_verts[i] for i in indices]
+                if any(p[2] <= NEAR_Z for p in pts_cam):
+                    continue
+
+                avg_z = sum(p[2] for p in pts_cam) / len(pts_cam)
+                proj_pts = [self.project_cam(p[0], p[1], p[2]) for p in pts_cam]
+                if any(pt is None for pt in proj_pts):
+                    continue
+
+                face_items.append((avg_z, proj_pts, shade))
+
+            face_items.sort(key=lambda item: item[0], reverse=True)
+
+            for _avg_z, proj_pts, shade in face_items:
+                self.ctx.fillStyle = shade_rgb(base_rgb, shade)
+                self.ctx.beginPath()
+                self.ctx.moveTo(proj_pts[0][0], proj_pts[0][1])
+                for pt in proj_pts[1:]:
+                    self.ctx.lineTo(pt[0], pt[1])
+                self.ctx.closePath()
+                self.ctx.fill()
+
+        if selected:
+            edge_color = "#f43f5e"
+            lw = 3.0
+        elif wire_only:
+            edge_color = "#4ade80"
+            lw = 1.8
+        else:
+            edge_color = theme["edge"]
+            lw = 1.5
+
+        for a, b in CUBE_EDGES:
+            self.draw_segment(world_verts[a], world_verts[b], edge_color, lw)
+
+    def _draw_seat_marker(self, blk):
+        top_y = blk["y"] + blk["sy"] + 0.02
+        bx, bz = blk["x"], blk["z"]
+        r = min(blk["sx"], blk["sz"]) * 0.42
+        self.draw_segment((bx - r, top_y, bz - r), (bx + r, top_y, bz + r), "#fff7ed", 2.0)
+
+    def _draw_player_character(self):
+        px, py, pz = self.player_x, self.player_y, self.player_z
+        yaw = self.player_yaw
+        is_seated = self.seated_block_idx is not None
+
+        if is_seated:
+            leg_l_rx = -1.35
+            leg_r_rx = -1.35
+            arm_rx = -0.35
+            torso_lean = -0.18
+            bob_y = 0.0
+            stretch_y = 0.94
+            wide_xz = 1.03
+        else:
+            speed_mag = math.hypot(self.player_vx, self.player_vz)
+            squash = self.land_squash * 0.22
+            stretch_y = max(0.76, 1.0 - squash + (0.07 if not self.player_on_ground and self.player_vy > 0 else 0.0))
+            wide_xz = 1.0 + squash * 0.45
+
+            if not self.player_on_ground:
+                if self.player_vy > 0.05:
+                    leg_l_rx = -0.45
+                    leg_r_rx = 0.35
+                    arm_rx = -0.55
+                    torso_lean = -0.14
+                    bob_y = 0.04
+                else:
+                    leg_l_rx = 0.25
+                    leg_r_rx = -0.20
+                    arm_rx = -0.30
+                    torso_lean = 0.08
+                    bob_y = -0.02
+            else:
+                leg_l_rx = math.sin(self.walk_phase) * min(0.75, speed_mag * 4.2)
+                leg_r_rx = -math.sin(self.walk_phase) * min(0.75, speed_mag * 4.2)
+                arm_rx = -leg_l_rx * 0.8
+                torso_lean = min(0.18, speed_mag * 1.1)
+                bob_y = abs(math.cos(self.walk_phase)) * min(0.08, speed_mag * 0.45)
+            py = py - squash * 0.25
+
+        base_y = py + bob_y
+
+        fwd_leg_off = 0.34 if is_seated else 0.0
+        leg_y_off = 0.22 if is_seated else 0.45 * stretch_y
+        for _side, sgn, l_rx in (("l", -1.0, leg_l_rx), ("r", 1.0, leg_r_rx)):
+            lx_off, _, lz_off = self.rotate_y(sgn * 0.24 * wide_xz, 0.0, fwd_leg_off, yaw)
+            leg_blk = self._normalize_block({
+                "x": px + lx_off,
+                "y": base_y + leg_y_off,
+                "z": pz + lz_off,
+                "sx": 0.20 * wide_xz,
+                "sy": 0.45 * stretch_y,
+                "sz": 0.22 * wide_xz,
+                "rx": l_rx, "ry": yaw,
+                "color_key": "legs",
+            })
+            self.draw_colored_cube(self._build_block_verts(leg_blk), "legs")
+
+        for sgn, a_dir in ((-1.0, 1.0), (1.0, -1.0)):
+            ax_off, _, az_off = self.rotate_y(sgn * 0.64 * wide_xz, 0.0, 0.0, yaw)
+            arm_blk = self._normalize_block({
+                "x": px + ax_off,
+                "y": base_y + (0.98 if is_seated else 1.32 * stretch_y),
+                "z": pz + az_off,
+                "sx": 0.16 * wide_xz,
+                "sy": 0.40 * stretch_y,
+                "sz": 0.18 * wide_xz,
+                "rx": arm_rx * a_dir, "ry": yaw,
+                "color_key": "skin",
+            })
+            self.draw_colored_cube(self._build_block_verts(arm_blk), "skin")
+
+        torso_blk = self._normalize_block({
+            "x": px,
+            "y": base_y + (1.00 if is_seated else 1.35 * stretch_y),
+            "z": pz,
+            "sx": 0.46 * wide_xz,
+            "sy": 0.48 * stretch_y,
+            "sz": 0.26 * wide_xz,
+            "rx": torso_lean, "ry": yaw,
+            "color_key": "torso",
+        })
+        self.draw_colored_cube(self._build_block_verts(torso_blk), "torso")
+
+        head_blk = self._normalize_block({
+            "x": px,
+            "y": base_y + (1.76 if is_seated else 2.12 * stretch_y),
+            "z": pz,
+            "sx": 0.32 * wide_xz,
+            "sy": 0.30 * stretch_y,
+            "sz": 0.32 * wide_xz,
+            "rx": torso_lean * 0.5, "ry": yaw,
+            "color_key": "skin",
+        })
+        self.draw_colored_cube(self._build_block_verts(head_blk), "skin")
+
+    def _update_selected_block_tool(self):
+        if self.selected_idx is None or not (0 <= self.selected_idx < len(self.placed_blocks)):
+            return
+        if not self.block_action_held:
+            return
+        blk = self.placed_blocks[self.selected_idx]
+
+        if self.active_tool == "resize":
+            step = 0.035
+            if "down" in self.block_action_held:
+                new_sy = blk["sy"] + step
+                diff = new_sy - blk["sy"]
+                blk["sy"] = new_sy
+                blk["y"] -= diff
+            if "up" in self.block_action_held:
+                new_sy = blk["sy"] + step
+                diff = new_sy - blk["sy"]
+                blk["sy"] = new_sy
+                blk["y"] += diff
+            if "right" in self.block_action_held:
+                new_sx = blk["sx"] + step
+                diff = new_sx - blk["sx"]
+                blk["sx"] = new_sx
+                blk["x"] += diff
+            if "left" in self.block_action_held:
+                new_sx = blk["sx"] + step
+                diff = new_sx - blk["sx"]
+                blk["sx"] = new_sx
+                blk["x"] -= diff
+
+        elif self.active_tool == "rotate":
+            rot_step = 0.045
+            if "left" in self.block_action_held:
+                blk["ry"] -= rot_step
+            if "right" in self.block_action_held:
+                blk["ry"] += rot_step
+            if "up" in self.block_action_held:
+                blk["rx"] -= rot_step
+            if "down" in self.block_action_held:
+                blk["rx"] += rot_step
+
+    def _check_seat_touch(self):
+        if self.seat_cooldown > 0:
+            self.seat_cooldown -= 1
+            return
+        if self.seated_block_idx is not None:
+            return
+
+        for idx, blk in enumerate(self.placed_blocks):
+            if not blk.get("is_seat"):
+                continue
+            top_y = blk["y"] + blk["sy"]
+            dx = abs(self.player_x - blk["x"])
+            dz = abs(self.player_z - blk["z"])
+            dy = abs(self.player_y - top_y)
+            if dx <= (blk["sx"] + 0.55) and dz <= (blk["sz"] + 0.55) and dy <= 1.25:
+                self.seated_block_idx = idx
+                self.player_x = blk["x"]
+                self.player_z = blk["z"]
+                self.player_y = top_y
+                self.player_vx = 0.0
+                self.player_vz = 0.0
+                self.player_vy = 0.0
+                self.player_yaw = blk.get("ry", 0.0)
+                self.player_on_ground = True
+                self.status_msg = "Сидит (ноги вперёд)! Жми ⬆ чтобы встать"
+                return
+
+    def _update_play_physics(self):
+        turn_speed = 0.042
+        if "left" in self.cam_turn_held or "arrowleft" in self.keys:
+            self.cam_yaw -= turn_speed
+        if "right" in self.cam_turn_held or "arrowright" in self.keys:
+            self.cam_yaw += turn_speed
+        if "up" in self.cam_turn_held or "arrowup" in self.keys:
+            self.cam_pitch = min(0.65, self.cam_pitch + 0.025)
+        if "down" in self.cam_turn_held or "arrowdown" in self.keys:
+            self.cam_pitch = max(-0.85, self.cam_pitch - 0.025)
+
+        if self.seated_block_idx is not None:
+            if 0 <= self.seated_block_idx < len(self.placed_blocks):
+                sb = self.placed_blocks[self.seated_block_idx]
+                self.player_x = sb["x"]
+                self.player_z = sb["z"]
+                self.player_y = sb["y"] + sb["sy"]
+                self.player_yaw = sb.get("ry", 0.0)
+            else:
+                self.seated_block_idx = None
+        else:
+            fwd_x = math.sin(self.cam_yaw)
+            fwd_z = math.cos(self.cam_yaw)
+            right_x = math.cos(self.cam_yaw)
+            right_z = -math.sin(self.cam_yaw)
+
+            in_fwd = -self.joy_dy
+            in_right = self.joy_dx
+            if "w" in self.keys:
+                in_fwd += 1.0
+            if "s" in self.keys:
+                in_fwd -= 1.0
+            if "d" in self.keys:
+                in_right += 1.0
+            if "a" in self.keys:
+                in_right -= 1.0
+
+            mag = math.hypot(in_fwd, in_right)
+            if mag > 1.0:
+                in_fwd /= mag
+                in_right /= mag
+
+            max_speed = 0.20
+            target_vx = (fwd_x * in_fwd + right_x * in_right) * max_speed
+            target_vz = (fwd_z * in_fwd + right_z * in_right) * max_speed
+
+            accel = 0.26 if self.player_on_ground else 0.11
+            self.player_vx += (target_vx - self.player_vx) * accel
+            self.player_vz += (target_vz - self.player_vz) * accel
+
+            self.player_x += self.player_vx
+            self.player_z += self.player_vz
+
+            horiz_speed = math.hypot(self.player_vx, self.player_vz)
+            if horiz_speed > 0.015:
+                target_yaw = math.atan2(self.player_vx, self.player_vz)
+                diff_yaw = (target_yaw - self.player_yaw + math.pi) % (2.0 * math.pi) - math.pi
+                self.player_yaw += diff_yaw * 0.22
+                if self.player_on_ground:
+                    self.walk_phase += horiz_speed * 1.65
+
+            prev_y = self.player_y
+            was_on_ground = self.player_on_ground
+            self.player_vy -= 0.018
+            self.player_y += self.player_vy
+            self.player_on_ground = False
+
+            pad_r = 0.35
+            for blk in self.placed_blocks:
+                if blk.get("is_seat"):
+                    continue
+                top_y = blk["y"] + blk["sy"]
+                if (blk["x"] - blk["sx"] - pad_r) <= self.player_x <= (blk["x"] + blk["sx"] + pad_r) and (
+                    blk["z"] - blk["sz"] - pad_r
+                ) <= self.player_z <= (blk["z"] + blk["sz"] + pad_r):
+                    if self.player_vy <= 0.0 and prev_y >= (top_y - 0.35) and self.player_y <= (top_y + 0.06):
+                        if not was_on_ground and self.player_vy < -0.08:
+                            self.land_squash = min(1.0, abs(self.player_vy) * 2.4)
+                        self.player_y = top_y
+                        self.player_vy = 0.0
+                        self.player_on_ground = True
+
+            on_baseplate_xz = (-BASEPLATE_HALF <= self.player_x <= BASEPLATE_HALF) and (
+                -BASEPLATE_HALF <= self.player_z <= BASEPLATE_HALF
+            )
+            if (not self.player_on_ground) and on_baseplate_xz:
+                if self.player_vy <= 0.0 and prev_y >= -0.25 and self.player_y <= 0.04:
+                    if not was_on_ground and self.player_vy < -0.08:
+                        self.land_squash = min(1.0, abs(self.player_vy) * 2.4)
+                    self.player_y = 0.0
+                    self.player_vy = 0.0
+                    self.player_on_ground = True
+
+            if self.land_squash > 0.0:
+                self.land_squash = max(0.0, self.land_squash - 0.12)
+
+            self._check_seat_touch()
+
+            if self.player_y <= VOID_Y:
+                self._respawn_player()
+                self.status_msg = "Упал в пустоту — респавн!"
+
+        cam_dist = 6.8
+        target_cx = self.player_x - math.sin(self.cam_yaw) * cam_dist
+        target_cz = self.player_z - math.cos(self.cam_yaw) * cam_dist
+        target_cy = self.player_y + 3.2 - math.sin(self.cam_pitch) * 2.2
+        self.cam_x += (target_cx - self.cam_x) * 0.24
+        self.cam_y += (target_cy - self.cam_y) * 0.24
+        self.cam_z += (target_cz - self.cam_z) * 0.24
+
+    def update_input(self):
+        if self.splash_timer > 0:
+            self.splash_timer -= 1
+            return
+
+        if self.play_mode:
+            self._update_play_physics()
+            return
+
+        move_speed = 0.26 if self.fly_mode else 0.16
+        turn_speed = 0.04
+        pitch_speed = 0.032
+
+        if "left" in self.cam_turn_held or "arrowleft" in self.keys:
+            self.cam_yaw -= turn_speed
+        if "right" in self.cam_turn_held or "arrowright" in self.keys:
+            self.cam_yaw += turn_speed
+        if "up" in self.cam_turn_held or "arrowup" in self.keys:
+            self.cam_pitch = min(1.35, self.cam_pitch + pitch_speed)
+        if "down" in self.cam_turn_held or "arrowdown" in self.keys:
+            self.cam_pitch = max(-1.35, self.cam_pitch - pitch_speed)
+
+        if self.fly_mode:
+            fwd_x = math.sin(self.cam_yaw) * math.cos(self.cam_pitch)
+            fwd_y = math.sin(self.cam_pitch)
+            fwd_z = math.cos(self.cam_yaw) * math.cos(self.cam_pitch)
+        else:
+            fwd_x = math.sin(self.cam_yaw)
+            fwd_y = 0.0
+            fwd_z = math.cos(self.cam_yaw)
+
+        right_x = math.cos(self.cam_yaw)
+        right_z = -math.sin(self.cam_yaw)
+
+        in_fwd = -self.joy_dy
+        in_right = self.joy_dx
+        if "w" in self.keys:
+            in_fwd += 1.0
+        if "s" in self.keys:
+            in_fwd -= 1.0
+        if "d" in self.keys:
+            in_right += 1.0
+        if "a" in self.keys:
+            in_right -= 1.0
+
+        mag = math.hypot(in_fwd, in_right)
+        if mag > 1.0:
+            in_fwd /= mag
+            in_right /= mag
+
+        if abs(in_fwd) > 0.03 or abs(in_right) > 0.03:
+            self.cam_x += (fwd_x * in_fwd + right_x * in_right) * move_speed
+            self.cam_z += (fwd_z * in_fwd + right_z * in_right) * move_speed
+            if self.fly_mode:
+                self.cam_y += fwd_y * in_fwd * move_speed
+
+        if "e" in self.keys or " " in self.keys:
+            self.cam_y += move_speed
+        if "q" in self.keys or "shift" in self.keys:
+            min_y = -25.0 if self.fly_mode else 1.8
+            self.cam_y = max(min_y, self.cam_y - move_speed)
+
+        self._update_selected_block_tool()
+
+    def _draw_sky(self, w, h):
+        grad = self.ctx.createLinearGradient(0, 0, 0, h)
+        grad.addColorStop(0.0, "#090d16")
+        grad.addColorStop(0.55, "#111c33")
+        grad.addColorStop(1.0, "#1e293b")
+        self.ctx.fillStyle = grad
+        self.ctx.fillRect(0, 0, w, h)
+
+    def render(self):
+        w = float(self.canvas.width or WIDTH)
+        h = float(self.canvas.height or HEIGHT)
+
+        if self.splash_timer > 0:
+            self._draw_splash_screen(w, h)
+            return
+
+        self._draw_sky(w, h)
+        self._draw_baseplate()
+        self.cube_spin += 0.025
+
+        sorted_blocks = sorted(
+            enumerate(self.placed_blocks),
+            key=lambda pair: (pair[1]["x"] - self.cam_x) ** 2 + (pair[1]["z"] - self.cam_z) ** 2,
+            reverse=True,
+        )
+
+        for idx, blk in sorted_blocks:
+            extra = (self.cube_spin - blk.get("phase", 0.0)) if blk.get("spinning") else 0.0
+            b_verts = self._build_block_verts(blk, extra_spin=extra)
+            is_sel = (not self.play_mode) and (idx == self.selected_idx)
+            self.draw_colored_cube(b_verts, blk.get("color_key", "blue"),
+                                   wire_only=False, selected=is_sel)
+            if blk.get("is_seat"):
+                self._draw_seat_marker(blk)
+            if is_sel and self.active_tool in ("rotate", "resize"):
+                self._draw_block_gizmo(blk)
+
+        if self.play_mode:
+            self._draw_player_character()
+        elif self.build_mode:
+            tx, ty, tz = self._get_target_spot()
+            prev_blk = self._normalize_block({
+                "x": tx, "y": ty, "z": tz, "color_key": self.color_key,
+            })
+            extra_prev = self.cube_spin if self.spin_block_type else 0.0
+            p_verts = self._build_block_verts(prev_blk, extra_spin=extra_prev)
+            self.draw_colored_cube(p_verts, self.color_key, wire_only=True)
+
+        mode_label = "PLAY" if self.play_mode else "STUDIO"
+        self.ctx.fillStyle = "#7dd3fc"
+        self.ctx.font = "bold 12px monospace"
+        self.ctx.fillText(
+            f"{ENGINE_NAME} v{ENGINE_TAG} {STUDIO_CREDIT} • {mode_label} • {self.status_msg}",
+            12, 124,
+        )
+
+        if self.show_help:
+            self.ctx.fillStyle = "#e2e8f0"
+            self.ctx.font = "11px monospace"
+            tip = (
+                "PLAY: ходи по карте, садись в сиденье (ноги вперёд); падение в пустоту = респавн"
+                if self.play_mode
+                else "STUDIO: строй, ставь пресеты (Дом / Машина / Сиденье) и жми «▶ Play (Играть)»"
+            )
+            self.ctx.fillText(tip, 12, 142)
+
+    def _loop(self, _timestamp):
+        self.update_input()
+        self.render()
+        js.window.requestAnimationFrame(self._on_frame)
+
+
+engine = MusyaEngine()
